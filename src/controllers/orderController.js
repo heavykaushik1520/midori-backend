@@ -1,0 +1,542 @@
+const fetch = require("node-fetch");
+const {
+  Order,
+  OrderItem,
+  Cart,
+  CartItem,
+} = require("../models");
+const Painting = require("../models/painting");
+const Jewellary = require("../models/jewellary");
+const Craft = require("../models/craft");
+const KeyHolder = require("../models/keyHolder");
+const commonUtils = require("./commonUtils");
+const { getShiprocketToken } = require("../utils/getShiprocketToken");
+const { getCartWithItems, fetchItemByType } = require("./cartController");
+
+// Create a new order from the user's cart
+async function createOrder(req, res) {
+  const userId = req.user.userId;
+  
+  try {
+    // Validate request body
+    if (!req.body) {
+      return res.status(400).json({ message: "Order details are mandatory." });
+    }
+
+    // Extract and validate order details
+    const {
+      firstName,
+      lastName,
+      mobileNumber,
+      emailAddress,
+      fullAddress,
+      townOrCity,
+      country,
+      state,
+      pinCode,
+    } = req.body;
+
+    // Comprehensive validation
+    const validationErrors = [];
+    
+    if (!firstName || typeof firstName !== "string" || !firstName.trim()) {
+      validationErrors.push("First Name is required and must be a non-empty string.");
+    }
+    if (!lastName || typeof lastName !== "string" || !lastName.trim()) {
+      validationErrors.push("Last Name is required and must be a non-empty string.");
+    }
+    if (!mobileNumber || !/^\d{10}$/.test(String(mobileNumber))) {
+      validationErrors.push("Mobile Number is required and must be exactly 10 digits.");
+    }
+    if (!emailAddress || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(emailAddress)) {
+      validationErrors.push("Valid Email Address is required.");
+    }
+    if (!fullAddress || typeof fullAddress !== "string" || !fullAddress.trim()) {
+      validationErrors.push("Full Address is required and must be a non-empty string.");
+    }
+    if (!townOrCity || typeof townOrCity !== "string" || !townOrCity.trim()) {
+      validationErrors.push("Town or City is required and must be a non-empty string.");
+    }
+    if (!country || typeof country !== "string" || !country.trim()) {
+      validationErrors.push("Country is required and must be a non-empty string.");
+    }
+    if (!state || typeof state !== "string" || !state.trim()) {
+      validationErrors.push("State is required and must be a non-empty string.");
+    }
+    if (!pinCode || !/^\d{6}$/.test(String(pinCode))) {
+      validationErrors.push("Pin Code is required and must be exactly 6 digits.");
+    }
+
+    if (validationErrors.length > 0) {
+      return res.status(400).json({ 
+        message: "Validation failed.", 
+        errors: validationErrors 
+      });
+    }
+
+    // Validate pincode for Indian addresses
+    if (country.toLowerCase() === 'india') {
+      const validatePinCode = commonUtils.isValidIndianPincode(pinCode);
+      if (!validatePinCode) {
+        return res.status(400).json({ message: "Invalid Indian pin code format." });
+      }
+      
+      const isRealPinCode = commonUtils.isRealPincode(pinCode);
+      if (!isRealPinCode) {
+        return res.status(400).json({ message: "Pin code does not exist in India." });
+      }
+    }
+
+    // Get user's cart with all items
+    const cart = await getCartWithItems(userId);
+
+    if (!cart || !cart.items || cart.items.length === 0) {
+      return res.status(400).json({ 
+        message: "Cart is empty. Add items to your cart before placing an order." 
+      });
+    }
+
+    // Get cart items from database to get productType and itemId
+    const dbCart = await Cart.findOne({
+      where: { userId },
+      include: [{ model: CartItem, as: 'cartItems' }],
+    });
+
+    // Validate items are still available and calculate total
+    const unavailableItems = [];
+    let totalAmount = 0;
+
+    for (const cartItem of dbCart.cartItems || []) {
+      const item = await fetchItemByType(cartItem.productType, cartItem.itemId);
+      if (!item) {
+        unavailableItems.push({ 
+          productType: cartItem.productType,
+          itemId: cartItem.itemId, 
+          name: "Item not found" 
+        });
+      } else {
+        totalAmount += parseFloat(item.price) * cartItem.quantity;
+      }
+    }
+
+    if (unavailableItems.length > 0) {
+      return res.status(400).json({
+        message: "Some items in your cart are no longer available.",
+        unavailableItems
+      });
+    }
+
+    // Create order
+    const order = await Order.create({
+      userId,
+      totalAmount: totalAmount.toFixed(2),
+      firstName: firstName.trim(),
+      lastName: lastName.trim(),
+      mobileNumber: parseInt(mobileNumber),
+      emailAddress: emailAddress.trim(),
+      fullAddress: fullAddress.trim(),
+      townOrCity: townOrCity.trim(),
+      country: country.trim(),
+      state: state.trim(),
+      pinCode: parseInt(pinCode),
+      status: 'pending'
+    });
+
+    // Create order items from cart items
+    const orderItems = [];
+    for (const cartItem of dbCart.cartItems || []) {
+      const item = await fetchItemByType(cartItem.productType, cartItem.itemId);
+      if (item) {
+        // Handle images (could be JSON string or array)
+        let itemImage = item.thumbnailImage;
+        if (!itemImage && item.images) {
+          if (Array.isArray(item.images) && item.images.length > 0) {
+            itemImage = item.images[0];
+          } else if (typeof item.images === 'string') {
+            try {
+              const parsedImages = JSON.parse(item.images);
+              itemImage = Array.isArray(parsedImages) && parsedImages.length > 0 ? parsedImages[0] : null;
+            } catch (e) {
+              // If parsing fails, try splitting by comma
+              const splitImages = item.images.split(',').filter(Boolean);
+              itemImage = splitImages.length > 0 ? splitImages[0] : null;
+            }
+          }
+        }
+
+        orderItems.push({
+          orderId: order.id,
+          productType: cartItem.productType,
+          itemId: cartItem.itemId,
+          quantity: cartItem.quantity,
+          priceAtPurchase: parseFloat(item.price),
+          itemTitle: item.title,
+          itemImage: itemImage || null,
+        });
+      }
+    }
+
+    await OrderItem.bulkCreate(orderItems);
+
+    // Clear cart after successful order creation
+    await CartItem.destroy({ where: { cartId: dbCart.id } });
+
+    // Fetch complete order with items for response
+    const completeOrder = await Order.findByPk(order.id, {
+      include: [
+        {
+          model: OrderItem,
+          as: "orderItems",
+        },
+      ],
+    });
+
+    // Format order items with item details
+    const formattedOrderItems = [];
+    for (const orderItem of completeOrder.orderItems || []) {
+      const item = await fetchItemByType(orderItem.productType, orderItem.itemId);
+      
+      // Handle images for display
+      let images = [];
+      if (item && item.images) {
+        if (typeof item.images === 'string') {
+          try {
+            images = JSON.parse(item.images);
+          } catch (e) {
+            images = item.images.split(',').filter(Boolean);
+          }
+        } else if (Array.isArray(item.images)) {
+          images = item.images;
+        }
+      }
+      
+      formattedOrderItems.push({
+        ...orderItem.toJSON(),
+        item: item ? {
+          id: item.id,
+          title: item.title,
+          price: item.price,
+          thumbnailImage: item.thumbnailImage,
+          images: images,
+          productType: orderItem.productType,
+        } : {
+          id: orderItem.itemId,
+          title: orderItem.itemTitle,
+          price: orderItem.priceAtPurchase,
+          thumbnailImage: orderItem.itemImage,
+          productType: orderItem.productType,
+        },
+      });
+    }
+
+    completeOrder.orderItems = formattedOrderItems;
+
+    res.status(201).json({
+      message: "Order created successfully. Proceed to payment.",
+      order: completeOrder,
+      nextStep: "payment"
+    });
+
+  } catch (error) {
+    console.error('Error creating order:', error);
+    
+    if (error.name === 'SequelizeValidationError') {
+      return res.status(400).json({ 
+        message: "Validation error.", 
+        errors: error.errors.map(e => e.message) 
+      });
+    }
+    
+    res.status(500).json({ 
+      message: "Failed to create order.", 
+      error: error.message 
+    });
+  }
+}
+
+async function getMyOrders(req, res) {
+  try {
+    const userId = req.user.userId;
+    const { page = 1, limit = 10, status } = req.query;
+    const offset = (page - 1) * limit;
+
+    // Build where clause
+    const where = { userId };
+    if (status && ['pending', 'paid', 'processing', 'shipped', 'delivered', 'cancelled'].includes(status)) {
+      where.status = status;
+    }
+
+    const { count, rows: orders } = await Order.findAndCountAll({
+      where,
+      include: [
+        {
+          model: OrderItem,
+          as: "orderItems",
+        },
+      ],
+      order: [["createdAt", "DESC"]],
+      limit: parseInt(limit),
+      offset: offset,
+    });
+
+    // Format order items with item details
+    const formattedOrders = await Promise.all(orders.map(async (order) => {
+      const formattedItems = [];
+      for (const orderItem of order.orderItems || []) {
+        const item = await fetchItemByType(orderItem.productType, orderItem.itemId);
+        formattedItems.push({
+          ...orderItem.toJSON(),
+          item: item ? {
+            id: item.id,
+            title: item.title || orderItem.itemTitle,
+            price: item.price || orderItem.priceAtPurchase,
+            thumbnailImage: item.thumbnailImage || orderItem.itemImage,
+            images: item.images || [],
+            productType: orderItem.productType,
+          } : {
+            id: orderItem.itemId,
+            title: orderItem.itemTitle,
+            price: orderItem.priceAtPurchase,
+            thumbnailImage: orderItem.itemImage,
+            productType: orderItem.productType,
+          },
+        });
+      }
+      return {
+        ...order.toJSON(),
+        orderItems: formattedItems,
+      };
+    }));
+
+    res.status(200).json({
+      pagination: {
+        totalItems: count,
+        totalPages: Math.ceil(count / limit),
+        currentPage: parseInt(page),
+        itemsPerPage: parseInt(limit)
+      },
+      orders: formattedOrders
+    });
+  } catch (error) {
+    console.error("Error fetching orders:", error);
+    res
+      .status(500)
+      .json({ message: "Failed to fetch orders.", error: error.message });
+  }
+}
+
+// Get a specific order
+async function getOrderById(req, res) {
+  try {
+    const { id } = req.params;
+    const userId = req.user.userId;
+
+    if (!id || isNaN(parseInt(id))) {
+      return res
+        .status(400)
+        .json({ message: "Invalid or missing order id." });
+    }
+
+    const order = await Order.findOne({
+      where: { id, userId },
+      include: [
+        {
+          model: OrderItem,
+          as: "orderItems",
+        },
+      ],
+    });
+
+    if (!order) {
+      return res.status(404).json({ message: "Order not found or does not belong to you." });
+    }
+
+    // Format order items with item details
+    const formattedItems = [];
+    for (const orderItem of order.orderItems || []) {
+      const item = await fetchItemByType(orderItem.productType, orderItem.itemId);
+      
+      // Handle images for display
+      let images = [];
+      if (item && item.images) {
+        if (typeof item.images === 'string') {
+          try {
+            images = JSON.parse(item.images);
+          } catch (e) {
+            images = item.images.split(',').filter(Boolean);
+          }
+        } else if (Array.isArray(item.images)) {
+          images = item.images;
+        }
+      }
+      
+      formattedItems.push({
+        ...orderItem.toJSON(),
+        item: item ? {
+          id: item.id,
+          title: item.title || orderItem.itemTitle,
+          price: item.price || orderItem.priceAtPurchase,
+          thumbnailImage: item.thumbnailImage || orderItem.itemImage,
+          images: images,
+          productType: orderItem.productType,
+        } : {
+          id: orderItem.itemId,
+          title: orderItem.itemTitle,
+          price: orderItem.priceAtPurchase,
+          thumbnailImage: orderItem.itemImage,
+          productType: orderItem.productType,
+        },
+      });
+    }
+    order.orderItems = formattedItems;
+
+    // Calculate order summary
+    const orderSummary = {
+      totalItems: order.orderItems.reduce((sum, item) => sum + item.quantity, 0),
+      totalAmount: parseFloat(order.totalAmount),
+      status: order.status,
+      orderDate: order.createdAt,
+      shippingAddress: {
+        firstName: order.firstName,
+        lastName: order.lastName,
+        fullAddress: order.fullAddress,
+        townOrCity: order.townOrCity,
+        state: order.state,
+        country: order.country,
+        pinCode: order.pinCode,
+        mobileNumber: order.mobileNumber,
+        emailAddress: order.emailAddress,
+      }
+    };
+
+    res.status(200).json({
+      order: {
+        ...order.toJSON(),
+        summary: orderSummary
+      }
+    });
+  } catch (error) {
+    console.error("Error fetching order:", error);
+    res
+      .status(500)
+      .json({ message: "Failed to fetch order.", error: error.message });
+  }
+}
+
+// Cancel an order (only if pending)
+async function cancelOrder(req, res) {
+  try {
+    const { id } = req.params;
+    const userId = req.user.userId;
+
+    if (!id || isNaN(parseInt(id))) {
+      return res
+        .status(400)
+        .json({ message: "Invalid or missing order id." });
+    }
+
+    const order = await Order.findOne({
+      where: { id, userId }
+    });
+
+    if (!order) {
+      return res.status(404).json({ message: "Order not found or does not belong to you." });
+    }
+
+    // Only allow cancellation of pending or paid orders
+    if (!['pending', 'paid'].includes(order.status)) {
+      return res.status(400).json({ 
+        message: `Cannot cancel order with status: ${order.status}. Only pending or paid orders can be cancelled.` 
+      });
+    }
+
+    // If order is paid, note that refund will be processed separately
+    if (order.status === 'paid') {
+      // In production, you might want to initiate refund here
+      // For now, we'll just cancel the order and note refund is needed
+      console.log(`Order ${order.id} is paid. Refund should be processed separately.`);
+    }
+
+    // Update order status to cancelled
+    await order.update({ status: 'cancelled' });
+
+    res.status(200).json({
+      message: "Order cancelled successfully.",
+      order: {
+        id: order.id,
+        status: order.status,
+        cancelledAt: new Date()
+      }
+    });
+  } catch (error) {
+    console.error("Error cancelling order:", error);
+    res
+      .status(500)
+      .json({ message: "Failed to cancel order.", error: error.message });
+  }
+}
+
+//created on 12-06
+async function trackOrderStatus(req, res) {
+  const userId = req.user?.userId;
+  const { orderId } = req.params;
+  try {
+    if (!orderId) {
+      return res
+        .status(400)
+        .json({ message: "Invalid or missing order ID." });
+    }
+    const order = await Order.findOne({
+      where: { id: orderId, userId },
+    });
+    if (!order) {
+      return res.status(404).json({ message: "Order not found." });
+    }
+    if (!order.shipmentId) {
+      return res
+        .status(404)
+        .json({ message: "Shipment not yet created for this order." });
+    }
+    const token = await getShiprocketToken();
+    const trackUrl = `https://apiv2.shiprocket.in/v1/external/courier/track/shipment/${order.shipmentId}`;
+    const response = await fetch(trackUrl, {
+      headers: {
+        Authorization: `Bearer ${token}`,
+        "Content-Type": "application/json",
+      },
+      timeout: 15000,
+    });
+    const data = await response.json();
+    if (!response.ok) {
+      const message = data?.message || "Failed to track shipment";
+      throw new Error(
+        `Shiprocket tracking API error [${response.status}]: ${message}`
+      );
+    }
+    if (!data?.tracking_data || !data.tracking_data.track_url) {
+      return res.status(200).json({
+        message:
+          "Tracking information not available yet. Please check back later.",
+        tracking: null,
+      });
+    }
+    res.status(200).json({
+      message: "Tracking fetched successfully.",
+      tracking: data.tracking_data,
+    });
+  } catch (err) {
+    console.error("Tracking error:", err.message);
+    res.status(500).json({
+      message: "Failed to fetch tracking information.",
+      error: err.message,
+    });
+  }
+}
+
+module.exports = {
+  createOrder,
+  getMyOrders,
+  getOrderById,
+  cancelOrder,
+  trackOrderStatus,
+};
