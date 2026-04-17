@@ -29,6 +29,17 @@ function validateImageGallery(imageGallery) {
   return null;
 }
 
+function parseAndValidatePrice(rawPrice) {
+  const normalized =
+    typeof rawPrice === "string" ? Number.parseFloat(rawPrice.trim()) : Number(rawPrice);
+
+  if (!Number.isFinite(normalized) || normalized < 0) {
+    return { error: "Product price must be a non-negative number." };
+  }
+
+  return { value: Number(normalized.toFixed(2)) };
+}
+
 router.post("/admin/categories", async (req, res) => {
   try {
     const { Category } = await initCategoryProductModels();
@@ -122,6 +133,10 @@ router.post("/admin/categories/:categoryId/products", async (req, res) => {
     if (!name) {
       return res.status(400).json({ message: "Product name is required." });
     }
+    const priceValidation = parseAndValidatePrice(req.body.price);
+    if (priceValidation.error) {
+      return res.status(400).json({ message: priceValidation.error });
+    }
 
     const galleryError = validateImageGallery(req.body.imageGallery);
     if (galleryError) {
@@ -137,6 +152,7 @@ router.post("/admin/categories/:categoryId/products", async (req, res) => {
       name,
       slug: slugify(req.body.slug || name),
       description: req.body.description || null,
+      price: priceValidation.value,
       thumbnailImage: req.body.thumbnailImage || null,
       imageGallery: req.body.imageGallery || null,
       displayOrder,
@@ -228,6 +244,10 @@ router.put("/admin/categories/:categoryId/products/:id", async (req, res) => {
     if (!name) {
       return res.status(400).json({ message: "Product name is required." });
     }
+    const priceValidation = parseAndValidatePrice(req.body.price);
+    if (priceValidation.error) {
+      return res.status(400).json({ message: priceValidation.error });
+    }
 
     const galleryError = validateImageGallery(req.body.imageGallery);
     if (galleryError) {
@@ -238,6 +258,7 @@ router.put("/admin/categories/:categoryId/products/:id", async (req, res) => {
       name,
       slug: slugify(req.body.slug || name),
       description: req.body.description || null,
+      price: priceValidation.value,
       thumbnailImage: req.body.thumbnailImage || null,
       imageGallery: req.body.imageGallery || null,
     });

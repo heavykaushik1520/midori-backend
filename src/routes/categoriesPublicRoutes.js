@@ -41,6 +41,7 @@ router.get("/categories/:slug", async (req, res) => {
             "name",
             "slug",
             "description",
+            "price",
             "thumbnailImage",
             "imageGallery",
             "displayOrder",
